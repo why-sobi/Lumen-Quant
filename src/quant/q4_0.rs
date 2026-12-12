@@ -113,45 +113,41 @@ impl QuantizedBlock for BlockQ4_0 {
         let scale = f16::from_le_bytes(bytes[0..2].try_into().unwrap()).to_f32();
         let v_scale = _mm256_set1_ps(scale);
         let xor8 = _mm_set1_epi8(8u8 as i8);
-        let sub8 = _mm_set1_epi8(8u8 as i8); // for signed clamping from [0..15] to [-8..7]
-        let low_mask = _mm_set1_epi8(0x0Fu8 as i8); // mask to extract low nibbles
+        let low_mask = _mm_set1_epi8(0x0Fu8 as i8);
 
-        // load 16 raw bytes into 128-bit register
         let raw = unsafe { _mm_loadu_si128(bytes[2..].as_ptr() as *const __m128i) };
+
         let raw_low  = _mm_and_si128(raw, low_mask);
         let raw_high = _mm_and_si128(_mm_srli_epi16(raw, 4), low_mask);
 
-        // XOR then subtract — matches scalar's (nibble ^ 8) - 8
-        let low  = _mm_sub_epi8(_mm_xor_si128(raw_low,  xor8), sub8);
-        let high = _mm_sub_epi8(_mm_xor_si128(raw_high, xor8), sub8);
+        let low  = _mm_sub_epi8(_mm_xor_si128(raw_low,  xor8), xor8);
+        let high = _mm_sub_epi8(_mm_xor_si128(raw_high, xor8), xor8);
 
-        // _mm_bsrli_si128 shifts register right by N bytes
-        // so cvtepi8_epi32 (which reads lowest 8 bytes) gets bytes 8..16
         let low_hi  = _mm_bsrli_si128(low,  8);
         let high_hi = _mm_bsrli_si128(high, 8);
 
-        // helper: widen 8xi8 → 8xi32 → 8xf32 → multiply scale → store at output[base], [base+2], ...
-        // we store interleaved: low nibbles at even indices, high nibbles at odd indices
-        #[inline(always)]
-        unsafe fn process_and_store(src: __m128i, v_scale: __m256, output: *mut f32, base: usize) {
-            let i32s = unsafe { _mm256_cvtepi8_epi32(src)};           // 8xi8 → 8xi32
-            let f32s = unsafe { _mm256_cvtepi32_ps(i32s) };             // 8xi32 → 8xf32
-            let res  = unsafe { _mm256_mul_ps(f32s, v_scale) };         // multiply scale
+        // store contiguous — no scatter
+        // layout: [even0..even15, odd0..odd15]
+        let mut tmp = [0f32; 32];
 
-            // store to temp then scatter to interleaved positions
-            // AVX2 has no native interleaved scatter so we use a temp array
-            let mut tmp = [0f32; 8];
-            unsafe {_mm256_storeu_ps(tmp.as_mut_ptr(), res) };
-            for j in 0..8 {
-                unsafe { *output.add(base + j * 2)  = tmp[j] };
-            }
+        let i32s = _mm256_cvtepi8_epi32(low);
+        unsafe { _mm256_storeu_ps(tmp.as_mut_ptr(),      _mm256_mul_ps(_mm256_cvtepi32_ps(i32s), v_scale)) };
+
+        let i32s = _mm256_cvtepi8_epi32(low_hi);
+        unsafe { _mm256_storeu_ps(tmp.as_mut_ptr().add(8), _mm256_mul_ps(_mm256_cvtepi32_ps(i32s), v_scale)) };
+
+        let i32s = _mm256_cvtepi8_epi32(high);
+        unsafe { _mm256_storeu_ps(tmp.as_mut_ptr().add(16), _mm256_mul_ps(_mm256_cvtepi32_ps(i32s), v_scale)) };
+
+        let i32s = _mm256_cvtepi8_epi32(high_hi);
+        unsafe { _mm256_storeu_ps(tmp.as_mut_ptr().add(24), _mm256_mul_ps(_mm256_cvtepi32_ps(i32s), v_scale)) };
+
+        // reinterleave: tmp[0..16] = even, tmp[16..32] = odd
+        // output[i*2] = even[i], output[i*2+1] = odd[i]
+        for i in 0..16 {
+            output[i * 2]     = tmp[i];
+            output[i * 2 + 1] = tmp[i + 16];
         }
-
-        let out_ptr = output.as_mut_ptr();
-        unsafe { process_and_store(low,     v_scale, out_ptr, 0) };  // even 0..14
-        unsafe { process_and_store(high,    v_scale, out_ptr, 1) };  // odd  1..15
-        unsafe { process_and_store(low_hi,  v_scale, out_ptr, 16) }; // even 16..30
-        unsafe { process_and_store(high_hi, v_scale, out_ptr, 17) }; // odd  17..31
     }
 
     fn dispatch_decode_fn() -> unsafe fn(&[u8], &mut [f32]) {
@@ -159,13 +155,13 @@ impl QuantizedBlock for BlockQ4_0 {
         // For example, if AVX2 is available, we can return a function that uses AVX2 intrinsics for faster decoding.
         // If not, we can return a scalar fallback function.
 
-        // #[cfg(target_arch = "x86_64")]
-        // {
-        //     if is_x86_feature_detected!("avx2") {
-        //         println!("[DECODER] DISPATCHING AVX2 DECODE");
-        //         return Self::dequantize_avx2;
-        //     }
-        // }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                println!("[DECODER] DISPATCHING AVX2 DECODE");
+                return Self::dequantize_avx2;
+            }
+        }
         println!("[DECODER] DISPATCHING SCALAR DECODE");
         Self::dequantize as unsafe fn(&[u8], &mut [f32]) // default to scalar decode if no special features are detected
         
